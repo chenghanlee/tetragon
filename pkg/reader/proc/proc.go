@@ -51,6 +51,10 @@ func GetStatsKtime(s []string) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	// BPF uses zero to identify a missing process-map entry.
+	if ktime == 0 {
+		return 1, nil
+	}
 	return ktime * (nanoPerSeconds / clktck), nil
 }
 
