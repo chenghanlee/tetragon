@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/aggregator"
@@ -68,7 +69,8 @@ type Server struct {
 }
 
 type getEventsListener struct {
-	events chan *tetragon.GetEventsResponse
+	events     chan *tetragon.GetEventsResponse
+	overflowed atomic.Uint64
 }
 
 func NewServer(ctx context.Context, cleanupWg *sync.WaitGroup, notifier Notifier, observer observer, hookRunner hookRunner) *Server {
@@ -96,25 +98,50 @@ func (l *getEventsListener) Notify(res *tetragon.GetEventsResponse) {
 	case l.events <- res:
 	default:
 		// events channel is full: drop the event so that we do not block everything
+		l.overflowed.Add(1)
 		eventmetrics.NotifyOverflowedEvents.WithLabelValues().Inc()
 	}
 }
 
-// removeNotifierAndDrain removes the events listener while draining
-// any events that may arrive during removal. This is required in order
-// not to deadlock the process manager.
-func (s *Server) removeNotifierAndDrain(l *getEventsListener) {
+func (l *getEventsListener) overflowError() error {
+	count := l.overflowed.Load()
+	if count == 0 {
+		return nil
+	}
+	return fmt.Errorf("event listener overflowed %d observations", count)
+}
+
+// removeNotifierAndDrain removes the listener and processes each event accepted before
+// removal. This prevents an orderly shutdown from discarding the exporter's tail.
+func (s *Server) removeNotifierAndDrain(
+	l *getEventsListener,
+	handleEvent func(*tetragon.GetEventsResponse) error,
+) error {
 	done := make(chan struct{})
 	go func() {
 		s.notifier.RemoveListener(l)
-		done <- struct{}{}
+		close(done)
 	}()
 
+	var firstErr error
+	handle := func(event *tetragon.GetEventsResponse) {
+		if firstErr == nil {
+			firstErr = handleEvent(event)
+		}
+	}
 	for {
 		select {
-		case <-l.events:
+		case event := <-l.events:
+			handle(event)
 		case <-done:
-			return
+			for {
+				select {
+				case event := <-l.events:
+					handle(event)
+				default:
+					return errors.Join(firstErr, l.overflowError())
+				}
+			}
 		}
 	}
 }
@@ -122,7 +149,8 @@ func (s *Server) GetEvents(request *tetragon.GetEventsRequest, server tetragon.F
 	return s.GetEventsWG(request, server, nil, nil)
 }
 
-func (s *Server) GetEventsWG(request *tetragon.GetEventsRequest, server tetragon.FineGuidanceSensors_GetEventsServer, closer io.Closer, readyWG *sync.WaitGroup) error {
+// GetEventsWG sends filtered events until its context stops or output fails.
+func (s *Server) GetEventsWG(request *tetragon.GetEventsRequest, server tetragon.FineGuidanceSensors_GetEventsServer, closer io.Closer, readyWG *sync.WaitGroup) (result error) {
 	logger.GetLogger().Debug("Received a GetEvents request",
 		"events.allow_list", request.GetAllowList(),
 		"events.deny_list", request.GetDenyList(),
@@ -149,13 +177,48 @@ func (s *Server) GetEventsWG(request *tetragon.GetEventsRequest, server tetragon
 		}
 		return err
 	}
-	if aggregator != nil {
-		go aggregator.Start()
+	fieldFilters, err := fieldfilters.FieldFiltersFromGetEventsRequest(request)
+	if err != nil {
+		if readyWG != nil {
+			readyWG.Done()
+		}
+		return fmt.Errorf("failed to create field filters: %w", err)
 	}
 
 	l := newListener()
 	s.notifier.AddListener(l)
-	defer s.removeNotifierAndDrain(l)
+	handleEvent := func(event *tetragon.GetEventsResponse) error {
+		if !filters.Apply(allowList, denyList, &pkgEvent.Event{Event: event}) {
+			return nil
+		}
+		for _, filter := range fieldFilters {
+			filtered, filterErr := filter.Filter(event)
+			if filterErr != nil {
+				logger.GetLogger().Warn("Failed to apply field filter", "filter", filter, logfields.Error, filterErr)
+				continue
+			}
+			event = filtered
+		}
+		if aggregator != nil {
+			return aggregator.Add(event)
+		}
+		return server.Send(event)
+	}
+	defer func() {
+		drainErr := s.removeNotifierAndDrain(l, handleEvent)
+		var aggregationErr error
+		if aggregator != nil {
+			aggregationErr = aggregator.Stop()
+		}
+		var closeErr error
+		if closer != nil {
+			closeErr = closer.Close()
+		}
+		if errors.Is(result, context.Canceled) {
+			result = nil
+		}
+		result = errors.Join(result, drainErr, aggregationErr, closeErr)
+	}()
 	if readyWG != nil {
 		readyWG.Done()
 	}
@@ -164,50 +227,15 @@ func (s *Server) GetEventsWG(request *tetragon.GetEventsRequest, server tetragon
 	for {
 		select {
 		case event := <-l.events:
-			if !filters.Apply(allowList, denyList, &pkgEvent.Event{Event: event}) {
-				// Event is filtered out. Nothing to do here. Continue.
-				continue
+			if handleErr := handleEvent(event); handleErr != nil {
+				return handleErr
 			}
-
-			// Get field filters
-			filters, err := fieldfilters.FieldFiltersFromGetEventsRequest(request)
-			if err != nil {
-				return fmt.Errorf("failed to create field filters: %w", err)
-			}
-
-			// Apply field filters
-			for _, filter := range filters {
-				ev, err := filter.Filter(event)
-				if err != nil {
-					logger.GetLogger().Warn("Failed to apply field filter", "filter", filter, logfields.Error, err)
-					continue
-				}
-				event = ev
-			}
-
-			if aggregator != nil {
-				// Send event to aggregator.
-				select {
-				case aggregator.GetEventChannel() <- event:
-				default:
-					logger.GetLogger().Warn("Aggregator buffer is full. Consider increasing AggregatorOptions.channel_buffer_size.",
-						"request", request)
-				}
-			} else {
-				// No need to aggregate. Directly send out the response.
-				if err = server.Send(event); err != nil {
-					return err
-				}
+			if overflowErr := l.overflowError(); overflowErr != nil {
+				return overflowErr
 			}
 		case <-server.Context().Done():
-			if closer != nil {
-				closer.Close()
-			}
 			return server.Context().Err()
 		case <-s.ctx.Done():
-			if closer != nil {
-				closer.Close()
-			}
 			return s.ctx.Err()
 		}
 	}

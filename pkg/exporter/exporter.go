@@ -41,6 +41,8 @@ type Exporter struct {
 	logFile          string
 	logsDir          string
 	rotationInterval time.Duration
+	done             chan struct{}
+	result           error
 }
 
 func NewExporter(
@@ -75,6 +77,7 @@ func NewExporter(
 		logFile:          logFile,
 		logsDir:          logsDir,
 		rotationInterval: option.Config.ExportFileRotationInterval,
+		done:             make(chan struct{}),
 	}
 	return e, nil
 }
@@ -91,16 +94,26 @@ func (e *Exporter) Start() error {
 
 	// Start the events processor
 	var readyWG sync.WaitGroup
-	var exporterStartErr error
 	readyWG.Add(1)
 	go func() {
 		if err := e.server.GetEventsWG(e.request, e, e.closer, &readyWG); err != nil {
-			exporterStartErr = fmt.Errorf("error starting JSON exporter: %w", err)
+			e.result = fmt.Errorf("run JSON exporter: %w", err)
 		}
+		close(e.done)
 	}()
 	readyWG.Wait()
+	select {
+	case <-e.done:
+		return e.result
+	default:
+		return nil
+	}
+}
 
-	return exporterStartErr
+// Wait reports output failure after the final drain, flush, and close.
+func (e *Exporter) Wait() error {
+	<-e.done
+	return e.result
 }
 
 func (e *Exporter) rotate() {
@@ -122,6 +135,7 @@ func (e *Exporter) Send(event *tetragon.GetEventsResponse) error {
 
 	if err := e.encoder.Encode(event); err != nil {
 		logger.GetLogger().Warn("Failed to JSON encode", logfields.Error, err)
+		return fmt.Errorf("encode JSON export event: %w", err)
 	}
 	eventsExportedTotal.Inc()
 	eventsExportTimestamp.Set(float64(event.GetTime().GetSeconds()))

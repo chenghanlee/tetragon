@@ -201,7 +201,24 @@ func tetragonExecute() error {
 	return tetragonExecuteCtx(ctx, cancel, func() {})
 }
 
-func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready func()) error {
+type exporterLifecycle struct {
+	output *exporter.Exporter
+	cancel context.CancelFunc
+	result *error
+}
+
+func (lifecycle exporterLifecycle) cancelOnError() {
+	if lifecycle.output.Wait() != nil {
+		lifecycle.cancel()
+	}
+}
+
+func (lifecycle exporterLifecycle) finish() {
+	lifecycle.cancel()
+	*lifecycle.result = errors.Join(*lifecycle.result, lifecycle.output.Wait())
+}
+
+func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready func()) (result error) {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 
@@ -476,6 +493,9 @@ func tetragonExecuteCtx(ctx context.Context, cancel context.CancelFunc, ready fu
 		if err = exporter.Start(); err != nil {
 			return err
 		}
+		lifecycle := exporterLifecycle{output: exporter, cancel: cancel2, result: &result}
+		go lifecycle.cancelOnError()
+		defer lifecycle.finish()
 	}
 
 	if option.Config.HealthServerAddress != "" {

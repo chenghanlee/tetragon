@@ -160,8 +160,8 @@ func (p *ProtojsonEncoder) Encode(v any) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(p.w, string(out))
-	return nil
+	_, err = fmt.Fprintln(p.w, string(out))
+	return err
 }
 
 const (

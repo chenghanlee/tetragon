@@ -6,6 +6,7 @@ package encoder
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 
@@ -20,6 +21,21 @@ import (
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/api/v1/tetragon/codegen/helpers"
 )
+
+type errorWriter struct {
+	err error
+}
+
+func (w errorWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestProtojsonEncoderReturnsWriteFailure(t *testing.T) {
+	want := errors.New("write failed")
+	encoder := NewProtojsonEncoder(errorWriter{err: want})
+
+	require.ErrorIs(t, encoder.Encode(&tetragon.GetEventsResponse{}), want)
+}
 
 func TestCompactEncoder_InvalidEventToString(t *testing.T) {
 	p := NewCompactEncoder(os.Stdout, Never, false, false, false)

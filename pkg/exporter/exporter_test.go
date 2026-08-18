@@ -6,6 +6,7 @@ package exporter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,6 +35,56 @@ import (
 type arrayWriter struct {
 	items []string
 	done  chan bool
+}
+
+type errorEncoder struct {
+	err error
+}
+
+func (e errorEncoder) Encode(any) error {
+	return e.err
+}
+
+func TestExporterSendReturnsEncodeFailure(t *testing.T) {
+	want := errors.New("encode failed")
+	exporter := &Exporter{encoder: errorEncoder{err: want}}
+
+	require.ErrorIs(t, exporter.Send(&tetragon.GetEventsResponse{}), want)
+}
+
+func TestExporterWaitReturnsLateEncodeFailure(t *testing.T) {
+	var waitGroup sync.WaitGroup
+	eventNotifier := newFakeNotifier()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	grpcServer := server.NewServer(
+		ctx,
+		&waitGroup,
+		eventNotifier,
+		&server.FakeObserver{},
+		rthooks.DummyHookRunner{},
+	)
+	want := errors.New("encode failed")
+	writer := newArrayWriter(1)
+	exporter, err := NewExporter(
+		ctx,
+		&tetragon.GetEventsRequest{},
+		grpcServer,
+		errorEncoder{err: want},
+		writer,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, exporter.Start())
+
+	eventNotifier.NotifyListener(nil, &tetragon.GetEventsResponse{
+		Event: &tetragon.GetEventsResponse_ProcessExec{
+			ProcessExec: &tetragon.ProcessExec{},
+		},
+	})
+	<-eventNotifier.removed
+
+	require.ErrorIs(t, exporter.Wait(), want)
 }
 
 func newArrayWriter(size int) *arrayWriter {
